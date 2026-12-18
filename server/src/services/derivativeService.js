@@ -22,6 +22,47 @@ function toBase64Urn(urn) {
         .replace(/=+$/, '');
 }
 
+// ────────────────────── Region ──────────────────────
+
+// Model Derivative data lives in a regional data center, chosen with the
+// `region` header (Autodesk defaults to US when it is omitted).
+const REGIONS = ['US', 'EMEA', 'AUS'];
+
+/** Best guess from the storage part of the URN, e.g. "urn:adsk.wipprodanz:...". */
+function regionFromUrn(urn) {
+    const storage = (/^urn:adsk\.([^:]+):/i.exec(urn) || [])[1] || '';
+    if (/aus|anz/i.test(storage)) return 'AUS';
+    if (/emea|eu/i.test(storage)) return 'EMEA';
+    return 'US';
+}
+
+/**
+ * Find the region that serves this URN. A region holding a manifest wins;
+ * otherwise the first one answering 404 (reachable, not translated yet).
+ * If every region refuses, the error from the best-guess region is thrown.
+ */
+async function resolveRegion(token, urn) {
+    const guess = regionFromUrn(urn);
+    const storage = (/^urn:adsk\.([^:]+):/i.exec(urn) || [])[1] || 'unknown';
+    let untranslated = null;
+    let firstError = null;
+    for (const region of [guess, ...REGIONS.filter((r) => r !== guess)]) {
+        try {
+            await getManifest(token, urn, region);
+            console.log(`[derivative] storage=${storage} region=${region} manifest found`);
+            return region;
+        } catch (err) {
+            const status = err.response?.status;
+            console.warn(`[derivative] storage=${storage} region=${region} manifest -> ${status || err.code || err.message}`);
+            if (![400, 401, 403, 404].includes(status)) throw err;
+            if (status === 404) untranslated = untranslated || region;
+            firstError = firstError || err;
+        }
+    }
+    if (untranslated) return untranslated;
+    throw firstError;
+}
+
 // ────────────────────── Translation ──────────────────────
 
 async function startTranslation(token, urn, region = 'US') {
@@ -31,11 +72,10 @@ async function startTranslation(token, urn, region = 'US') {
         await apsRequest(token).post('/modelderivative/v2/designdata/job', {
             input: { urn: encoded },
             output: {
-                destination: { region },
                 formats: [{ type: 'svf2', views: ['2d', '3d'] }]
             }
         }, {
-            headers: { 'Content-Type': 'application/json', 'x-ads-force': 'true' }
+            headers: { 'Content-Type': 'application/json', 'x-ads-force': 'true', region }
         });
     } catch (err) {
         console.error(`[derivative] startTranslation failed: ${err.response?.status}`);
@@ -43,40 +83,27 @@ async function startTranslation(token, urn, region = 'US') {
     }
 }
 
-async function getManifest(token, urn) {
+async function getManifest(token, urn, region) {
     const r = await apsRequest(token).get(
-        `/modelderivative/v2/designdata/${toBase64Urn(urn)}/manifest`
+        `/modelderivative/v2/designdata/${toBase64Urn(urn)}/manifest`,
+        { headers: { region } }
     );
     return r.data;
 }
 
-async function waitForTranslation(token, urn, { timeoutMs = 10 * 60 * 1000, intervalMs = 5000 } = {}) {
+async function waitForTranslation(token, urn, region, { timeoutMs = 10 * 60 * 1000, intervalMs = 5000 } = {}) {
     const start = Date.now();
     let translationStarted = false;
-    let region = 'US';
     while (Date.now() - start < timeoutMs) {
         let manifest;
         try {
-            manifest = await getManifest(token, urn);
+            manifest = await getManifest(token, urn, region);
             console.log(`[derivative] manifest status=${manifest.status} progress=${manifest.progress || ''}`);
         } catch (err) {
             if (err.response?.status === 404) {
                 if (!translationStarted) {
-                    try {
-                        await startTranslation(token, urn, region);
-                        translationStarted = true;
-                    } catch (regErr) {
-                        if (region === 'US') {
-                            console.warn('[derivative] US rejected, trying EMEA');
-                            region = 'EMEA';
-                            try {
-                                await startTranslation(token, urn, region);
-                                translationStarted = true;
-                            } catch (emErr) {
-                                throw new Error(`Translation rejected: ${emErr.message}`);
-                            }
-                        } else { throw regErr; }
-                    }
+                    await startTranslation(token, urn, region);
+                    translationStarted = true;
                 }
                 await sleep(intervalMs);
                 continue;
@@ -93,9 +120,10 @@ async function waitForTranslation(token, urn, { timeoutMs = 10 * 60 * 1000, inte
 
 // ────────────────────── Metadata ──────────────────────
 
-async function getModelViews(token, urn) {
+async function getModelViews(token, urn, region) {
     const r = await apsRequest(token).get(
-        `/modelderivative/v2/designdata/${toBase64Urn(urn)}/metadata`
+        `/modelderivative/v2/designdata/${toBase64Urn(urn)}/metadata`,
+        { headers: { region } }
     );
     return r.data?.data?.metadata || [];
 }
@@ -126,12 +154,35 @@ function parseViewName(name) {
 
 // ────────────────────── Properties ──────────────────────
 
-async function getViewProperties(token, urn, guid) {
+const MAX_RATE_LIMIT_RETRIES = 5;
+
+/** Run `fn`, waiting and retrying when Autodesk answers 429 (rate limited). */
+async function withRateLimitRetry(fn) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await fn();
+        } catch (err) {
+            if (err.response?.status !== 429 || attempt >= MAX_RATE_LIMIT_RETRIES) throw err;
+            // Honour Retry-After (seconds) when sent, else back off 5s, 10s, 20s...
+            const header = err.response.headers?.['retry-after'];
+            const seconds = header && Number.isFinite(Number(header))
+                ? Number(header)
+                : 5 * 2 ** attempt;
+            const waitMs = Math.min(60, seconds) * 1000 + Math.floor(Math.random() * 500);
+            console.warn(`[derivative] rate limited, retrying in ${Math.round(waitMs / 1000)}s (attempt ${attempt + 1})`);
+            await sleep(waitMs);
+        }
+    }
+}
+
+async function getViewProperties(token, urn, guid, region) {
     const encoded = toBase64Urn(urn);
     const url = `/modelderivative/v2/designdata/${encoded}/metadata/${guid}/properties`;
 
     async function tryFetch() {
-        const r = await apsRequest(token).get(url, { params: { forceget: 'true' } });
+        const r = await withRateLimitRetry(() =>
+            apsRequest(token).get(url, { params: { forceget: 'true' }, headers: { region } })
+        );
         return r.data;
     }
 
@@ -250,10 +301,11 @@ async function getSheets(token, urn) {
     if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) return cached.data;
 
     // 1. Ensure translated.
-    await waitForTranslation(token, urn);
+    const region = await resolveRegion(token, urn);
+    await waitForTranslation(token, urn, region);
 
     // 2. Get model views; the 2D views are the sheets.
-    const views = await getModelViews(token, urn);
+    const views = await getModelViews(token, urn, region);
     const sheetViews = filterSheetViews(views);
     console.log(`[derivative] ${views.length} total views, ${sheetViews.length} identified as sheets`);
 
@@ -264,13 +316,15 @@ async function getSheets(token, urn) {
     // 3. Query properties for each sheet view in parallel (limit concurrency).
     const limit = pLimit(5);
     const sheets = [];
+    let incomplete = 0;
 
     console.log(`[derivative] querying properties for ${sheetViews.length} sheet views...`);
     const results = await Promise.all(
         sheetViews.map((view) =>
             limit(async () => {
                 const { sheetNumber, sheetName } = parseViewName(view.name);
-                const propsData = await getViewProperties(token, urn, view.guid);
+                const propsData = await getViewProperties(token, urn, view.guid, region);
+                if (!propsData?.data?.collection) incomplete++;
                 const parameters = propsData ? extractParametersFromView(propsData) : {};
 
                 // Ensure the canonical keys are present (from view name as fallback).
@@ -306,7 +360,12 @@ async function getSheets(token, urn) {
     });
 
     const data = { urn, sheets, parameterKeys };
-    sheetsCache.set(urn, { fetchedAt: Date.now(), data });
+    if (incomplete) {
+        // Don't cache, so reloading the model tries the missing sheets again.
+        console.warn(`[derivative] ${incomplete} sheet(s) loaded without full parameters; result not cached`);
+    } else {
+        sheetsCache.set(urn, { fetchedAt: Date.now(), data });
+    }
     return data;
 }
 
