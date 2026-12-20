@@ -15,9 +15,57 @@ function renderTree(containerId, mode, onSelect) {
                 id: hub.id, label: hub.attributes.name, type: 'hub', mode
             }));
         });
+        return openLastFolder(container, mode);
     }).catch((err) => {
         container.innerHTML = `<div class="error">${err.message}</div>`;
     });
+}
+
+// ----- Last used folder (kept in this browser) -----
+function lastFolderKey(mode) { return `sheetforge.folder.${mode}`; }
+
+/** Save the ids from the hub down to `folderNode`. */
+function rememberFolder(folderNode, mode) {
+    const path = [];
+    for (let n = folderNode; n; n = n.parentElement.closest('.tree-node')) path.unshift(n.dataset.id);
+    try { localStorage.setItem(lastFolderKey(mode), JSON.stringify(path)); } catch { /* storage blocked */ }
+}
+
+/**
+ * Expand the tree down to the last used folder and scroll to it, without
+ * selecting anything. Stops where the path no longer exists, or as soon as the
+ * user clicks in the tree.
+ */
+async function openLastFolder(container, mode) {
+    let path;
+    try { path = JSON.parse(localStorage.getItem(lastFolderKey(mode))); } catch { return; }
+    if (!Array.isArray(path) || !path.length) return;
+
+    let interrupted = false;
+    container.addEventListener('click', () => { interrupted = true; }, { once: true });
+
+    let list = container;
+    let node = null;
+    for (const [i, id] of path.entries()) {
+        const next = [...list.children].find((n) => n.dataset.id === id);
+        if (!next) break;
+        node = next;
+        const isLast = i === path.length - 1;
+        if (isLast && mode === 'target') {
+            const tag = document.createElement('span');
+            tag.className = 'tree-last-used';
+            tag.textContent = 'Last used';
+            node.querySelector('.tree-label').after(tag);
+        } else {
+            await node._setOpen(true);
+            if (interrupted) return;
+            list = node.querySelector('.tree-children');
+        }
+    }
+    if (node) {
+        const row = node.querySelector('.tree-row');
+        container.scrollTop += row.getBoundingClientRect().top - container.getBoundingClientRect().top - 8;
+    }
 }
 
 function getTreeCallback(node) {
@@ -55,6 +103,7 @@ function buildNode({ id, label, type, mode, projectId, included }) {
             e.stopPropagation();
             document.querySelectorAll(`#${node.closest('.tree').id} .tree-row.selected`).forEach((el) => el.classList.remove('selected'));
             row.classList.add('selected');
+            rememberFolder(node, mode);
             const cb = getTreeCallback(node);
             if (cb) cb({ projectId: node.dataset.projectId, folderId: id, name: label });
         });
@@ -64,10 +113,23 @@ function buildNode({ id, label, type, mode, projectId, included }) {
     const children = document.createElement('div');
     children.className = 'tree-children';
 
-    row.addEventListener('click', async () => {
+    let loading = null;
+    node._setOpen = (open) => {
+        children.classList.toggle('open', open);
+        caret.classList.toggle('open', open);
+        // Swap folder icon to open variant for folders/projects.
+        if (type === 'folder' || type === 'project') {
+            icon.innerHTML = icons.render(open ? 'folder-open' : 'folder');
+        }
+        if (open && !loading) loading = loadChildren(children, node, type, mode);
+        return loading;
+    };
+
+    row.addEventListener('click', () => {
         if (mode === 'source' && type === 'file') {
             document.querySelectorAll(`#${node.closest('.tree').id} .tree-row.selected`).forEach((el) => el.classList.remove('selected'));
             row.classList.add('selected');
+            rememberFolder(node.parentElement.closest('.tree-node'), mode);
             let versionUrn = null;
             if (included) {
                 const v = included.find((x) => x.relationships?.item?.data?.id === id);
@@ -78,16 +140,7 @@ function buildNode({ id, label, type, mode, projectId, included }) {
             return;
         }
         if (type === 'file') return;
-        const open = children.classList.toggle('open');
-        caret.classList.toggle('open', open);
-        // Swap folder icon to open variant for folders/projects.
-        if (type === 'folder' || type === 'project') {
-            icon.innerHTML = icons.render(open ? 'folder-open' : 'folder');
-        }
-        if (open && !children.dataset.loaded) {
-            children.dataset.loaded = '1';
-            await loadChildren(children, node, type, mode);
-        }
+        node._setOpen(!children.classList.contains('open'));
     });
 
     node.append(row, children);

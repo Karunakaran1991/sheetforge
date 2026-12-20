@@ -5,8 +5,10 @@ const state = {
     target: null,
     deliveryMode: 'acc',
     sheetsData: null,
+    sheetsName: null, // model the sheets belong to
     exportId: null,
-    extractedFiles: null
+    extractedFiles: null,
+    running: false // an export is in progress
 };
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -56,14 +58,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     });
     document.getElementById('run-btn').addEventListener('click', handleRun);
+    document.getElementById('early-read-btn').addEventListener('click', handleEarlyRead);
+    document.getElementById('clear-cache').addEventListener('click', handleClearCache);
+    document.getElementById('preview-excel').addEventListener('click', exportPreviewToExcel);
 
-    naming.init({ onChange: updateArrangeSummary });
+    naming.init({ onChange: updateArrangeSummary, onPick: updatePickedSheets });
 
     installStepCollapse();
 });
 
 // ----- Step accordion -----
-const STEP_CARDS = ['source-card', 'params-card', 'arrange-card', 'delivery-card'];
+const STEP_CARDS = ['source-card', 'params-card', 'arrange-card', 'preview-card', 'delivery-card'];
 
 function installStepCollapse() {
     STEP_CARDS.forEach((id) => {
@@ -149,8 +154,21 @@ async function handleTokenLogin() {
     }
 }
 
+// The model load in progress. Picking another model aborts it, so a slow model
+// that finishes late cannot replace the newer choice.
+let modelLoad = null;
+
 async function handleSourceSelect(sel) {
+    modelLoad?.abort();
+    const load = modelLoad = new AbortController();
+    load.startedAt = Date.now();
     state.source = sel;
+    state.sheetsData = null; // belongs to the previous model
+    updateRunButton();
+    document.getElementById('params-ui').classList.add('hidden');
+    const status = document.getElementById('sheets-status');
+    status.textContent = '';
+    resetEarlyRead();
     const el = document.getElementById('selected-source');
     el.textContent = sel.name;
     el.classList.remove('hidden');
@@ -163,28 +181,163 @@ async function handleSourceSelect(sel) {
 
     expandStep('params-card');
     collapseStep('source-card');
-    document.getElementById('params-ui').classList.add('hidden');
-    const status = document.getElementById('sheets-status');
-    status.textContent = 'Translating model + reading sheet parameters (this can take a minute on first run)…';
+    status.textContent = 'Checking the model…';
     try {
-        const data = await api.post('/api/metadata/sheets', { versionUrn: sel.versionUrn });
-        state.sheetsData = data;
-        status.textContent = `Loaded ${data.sheets.length} sheet(s); ${data.parameterKeys.length} parameter(s) available.`;
-        naming.setData(data.parameterKeys, data.sheets);
-        document.getElementById('params-ui').classList.remove('hidden');
-        document.getElementById('arrange-card').hidden = false;
-        document.getElementById('delivery-card').hidden = false;
-        updateParamsSummary();
-        updateArrangeSummary();
-        updateDeliverySummary();
-
-        if (!document.getElementById('target-tree').dataset.mounted) {
-            mountTree('target-tree', 'target', handleTargetSelect);
-            document.getElementById('target-tree').dataset.mounted = '1';
-        }
-        updateRunButton();
+        sel.versionUrn = await getLatestVersion(sel, load.signal);
+        if (load.signal.aborted) return;
+        showLoadProgress(sel.versionUrn, load);
+        const data = await api.post('/api/metadata/sheets', {
+            versionUrn: sel.versionUrn,
+            projectId: sel.projectId,
+            ...(state.runningUrn && { keepUrn: state.runningUrn })
+        }, load.signal);
+        if (load.signal.aborted) return;
+        showSheets(data, load.startedAt);
     } catch (err) {
-        status.textContent = `Failed to load sheets: ${err.message}`;
+        await load.earlyRead; // an early read may still succeed
+        if (load.signal.aborted) return;
+        status.textContent = `Failed to load sheets after ${formatDuration(Date.now() - load.startedAt)}: ${err.message}`;
+    } finally {
+        // Stops showLoadProgress and any early read.
+        if (!load.signal.aborted) {
+            load.abort();
+            resetEarlyRead();
+        }
+    }
+}
+
+/**
+ * The model's newest version right now. The folder list may be older than the
+ * last time the model was published.
+ */
+async function getLatestVersion(sel, signal) {
+    if (!sel.projectId || !sel.itemId) return sel.versionUrn;
+    const r = await api.get(`/api/projects/${encodeURIComponent(sel.projectId)}/items/${encodeURIComponent(sel.itemId)}/versions`, signal);
+    const versions = (r.data || []).map((v) => ({ id: v.id, number: v.attributes?.versionNumber || 0 }));
+    versions.sort((a, b) => b.number - a.number);
+    return versions[0]?.id || sel.versionUrn;
+}
+
+/** "4.2 s" or "3 min 37 s". */
+function formatDuration(ms) {
+    if (ms < 59950) return `${(ms / 1000).toFixed(1)} s`;
+    const seconds = Math.round(ms / 1000);
+    return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
+
+/** `startedAt` is when the model was picked, to show how long loading it took. */
+function showSheets(data, startedAt) {
+    state.sheetsData = data;
+    state.sheetsName = state.source.name;
+    document.getElementById('sheets-status').textContent =
+        `Loaded ${data.sheets.length} sheet(s) in ${formatDuration(Date.now() - startedAt)}; ${data.parameterKeys.length} parameter(s) available.${data.notice ? ` ${data.notice}` : ''}`;
+    naming.setData(data.parameterKeys, data.sheets, null, state.source.itemId);
+    document.getElementById('params-ui').classList.remove('hidden');
+    document.getElementById('arrange-card').hidden = false;
+    document.getElementById('preview-card').hidden = false;
+    document.getElementById('delivery-card').hidden = false;
+    updateParamsSummary();
+    updateArrangeSummary();
+    updateDeliverySummary();
+
+    if (!document.getElementById('target-tree').dataset.mounted) {
+        mountTree('target-tree', 'target', handleTargetSelect);
+        document.getElementById('target-tree').dataset.mounted = '1';
+    }
+    updatePickedSheets();
+}
+
+function updatePickedSheets() {
+    const { count, total } = naming.getPicked();
+    setStepSummary('preview-summary', count === total ? `· all ${total} sheets` : `· ${count} of ${total} sheets`);
+    document.getElementById('preview-excel').disabled = !count;
+    updateRunButton();
+}
+
+async function handleClearCache() {
+    const btn = document.getElementById('clear-cache');
+    const note = document.getElementById('cache-note');
+    if (state.running) { // the export still needs its PDFs
+        note.textContent = 'An export is running. Clear the memory when it has finished.';
+        return;
+    }
+    btn.disabled = true;
+    try {
+        const { models, pdfBytes } = await api.post('/api/metadata/clear-cache');
+        const freed = [
+            models && `${models} loaded model${models === 1 ? '' : 's'}`,
+            pdfBytes && `${Math.max(1, Math.round(pdfBytes / 1048576))} MB of exported PDFs`
+        ].filter(Boolean).join(' and ');
+        note.textContent = freed
+            ? `Memory cleared: ${freed}. Pick a model again to read it fresh from Autodesk.`
+            : 'There was nothing in memory to clear.';
+    } catch (err) {
+        note.textContent = `The memory could not be cleared: ${err.message}`;
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+function exportPreviewToExcel() {
+    const { headers, rows } = naming.getPreviewTable();
+    const url = URL.createObjectURL(xlsx.build('Sheets', headers, rows));
+    const a = document.createElement('a');
+    a.href = url;
+    const model = (state.sheetsName || 'Model').replace(/\.rvt$/i, '').replace(/[<>:"/\\|?*]/g, '_');
+    a.download = `${model} - sheet list.xlsx`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+function resetEarlyRead() {
+    document.getElementById('early-read').hidden = true;
+    document.getElementById('early-read-btn').disabled = false;
+    document.getElementById('early-read-note').textContent = '';
+}
+
+/** Read the sheets without waiting for Autodesk; the normal wait carries on meanwhile. */
+function handleEarlyRead() {
+    modelLoad.earlyRead = readEarly(modelLoad);
+}
+
+async function readEarly(load) {
+    const btn = document.getElementById('early-read-btn');
+    const note = document.getElementById('early-read-note');
+    btn.disabled = true;
+    note.textContent = 'Trying to read the sheets. This can take a few minutes for a large model…';
+    try {
+        const data = await api.post('/api/metadata/sheets',
+            { versionUrn: state.source.versionUrn, early: true }, load.signal);
+        if (load.signal.aborted) return;
+        load.abort(); // no need to wait any longer
+        resetEarlyRead();
+        showSheets(data, load.startedAt);
+    } catch {
+        if (load.signal.aborted) return;
+        btn.disabled = false;
+        note.textContent = 'The sheets can’t be read yet. Still waiting for Autodesk; you can try again in a few minutes.';
+    }
+}
+
+/** Keep the Step 2 status line up to date until `signal` is aborted. */
+async function showLoadProgress(versionUrn, { signal, startedAt }) {
+    for (let delay = 1000; ; delay = 3000) {
+        await sleep(delay);
+        if (signal.aborted) return;
+        let progress = null;
+        try {
+            progress = await api.post('/api/metadata/progress', { versionUrn }, signal);
+        } catch { /* only informational: try again next time */ }
+        if (signal.aborted) return;
+        if (!progress) continue;
+        if (progress.canReadEarly) document.getElementById('early-read').hidden = false;
+
+        const seconds = Math.round((Date.now() - startedAt) / 1000);
+        const waited = seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+        const what = progress.stage === 'reading'
+            ? 'Reading sheet parameters'
+            : `Autodesk is processing this model${progress.percent == null ? '' : `: ${progress.percent}%`}`;
+        document.getElementById('sheets-status').textContent = `${what} (waited ${waited})…`;
     }
 }
 
@@ -201,8 +354,8 @@ function updateRunButton() {
     const btn = document.getElementById('run-btn');
     const label = document.getElementById('run-btn-label');
     const needsTarget = state.deliveryMode !== 'zip';
-    const ready = state.source?.versionUrn && state.sheetsData && (!needsTarget || state.target);
-    btn.disabled = !ready;
+    const ready = state.source?.versionUrn && state.sheetsData && naming.getPicked().count && (!needsTarget || state.target);
+    btn.disabled = !ready || state.running;
     label.textContent = state.deliveryMode === 'zip'
         ? 'Download ZIP'
         : state.deliveryMode === 'both'
@@ -216,6 +369,13 @@ async function handleRun() {
     const fill = document.getElementById('progress-fill');
     const text = document.getElementById('progress-text');
     const result = document.getElementById('result');
+    // Fixed for the whole run, so later changes on the page cannot mix models.
+    const source = state.source;
+    const cfg = naming.getConfig();
+    const picked = naming.getPicked();
+    state.running = true;
+    state.runningUrn = source.versionUrn;
+    let exportId = null;
     btn.disabled = true;
     progress.classList.remove('hidden');
     result.classList.add('hidden');
@@ -224,10 +384,10 @@ async function handleRun() {
 
     try {
         const trig = await api.post('/api/export/trigger', {
-            projectId: state.source.projectId,
-            versionUrns: [state.source.versionUrn]
+            projectId: source.projectId,
+            versionUrns: [source.versionUrn]
         });
-        const exportId = trig.id || trig.exportId;
+        exportId = trig.id || trig.exportId;
         state.exportId = exportId;
         fill.style.width = '15%';
         text.textContent = 'Export running on ACC…';
@@ -235,7 +395,7 @@ async function handleRun() {
         let doneData;
         for (let i = 0; i < 120; i++) {
             await sleep(5000);
-            const s = await api.get(`/api/export/${state.source.projectId}/${exportId}/status`);
+            const s = await api.get(`/api/export/${source.projectId}/${exportId}/status`);
             const st = (s.status || '').toLowerCase();
             if (['successful', 'completed', 'success', 'partialsuccess'].includes(st)) {
                 doneData = s; break;
@@ -254,12 +414,15 @@ async function handleRun() {
 
         fill.style.width = '75%';
         text.textContent = 'Computing renames…';
-        const cfg = naming.getConfig();
         const prev = await api.post('/api/export/preview', {
-            exportId, versionUrn: state.source.versionUrn,
-            pattern: cfg.pattern, separators: cfg.separators, placeholder: cfg.placeholder
+            exportId, versionUrn: source.versionUrn,
+            pattern: cfg.pattern, separators: cfg.separators, placeholder: cfg.placeholder,
+            ...(picked.ids && { sheetIds: picked.ids })
         });
+        // Without this, an empty file list would mean "every file" to the server.
+        if (!prev.rows.length) throw new Error('Autodesk returned no PDFs for the ticked sheets.');
         renderFileTable(prev.rows);
+        const missing = prev.missing?.length ? ` No PDF was returned for: ${prev.missing.join(', ')}.` : '';
 
         const mode = state.deliveryMode;
         const fileIds = getCheckedFileIds();
@@ -269,7 +432,7 @@ async function handleRun() {
             text.textContent = 'Uploading renamed PDFs to ACC…';
             const up = await api.post('/api/upload/acc', {
                 exportId,
-                versionUrn: state.source.versionUrn,
+                versionUrn: source.versionUrn,
                 fileIds,
                 pattern: cfg.pattern, separators: cfg.separators, placeholder: cfg.placeholder,
                 targetProjectId: state.target.projectId,
@@ -277,17 +440,17 @@ async function handleRun() {
             });
             applyUploadStatuses(up.results);
             result.className = 'alert ' + (up.successCount === up.totalCount ? 'alert-success' : 'alert-error');
-            result.textContent = `Uploaded ${up.successCount}/${up.totalCount} to ${state.target.name}`;
+            result.textContent = `Uploaded ${up.successCount}/${up.totalCount} to ${state.target.name}.${missing}`;
             result.classList.remove('hidden');
         }
 
         if (mode === 'zip' || mode === 'both') {
             fill.style.width = '95%';
             text.textContent = 'Building ZIP…';
-            await downloadZip(exportId, state.source.versionUrn, cfg, fileIds);
+            await downloadZip(exportId, source.versionUrn, cfg, fileIds);
             if (mode === 'zip') {
                 result.className = 'alert alert-success';
-                result.textContent = 'Downloaded renamed PDFs as ZIP.';
+                result.textContent = `Downloaded ${fileIds.length} renamed file(s) as ZIP.${missing}`;
                 result.classList.remove('hidden');
             }
         }
@@ -300,7 +463,11 @@ async function handleRun() {
         result.textContent = err.message;
         result.classList.remove('hidden');
     } finally {
-        btn.disabled = false;
+        state.running = false;
+        state.runningUrn = null;
+        // The server need not keep the PDFs. If this fails they expire by themselves.
+        if (exportId) api.post('/api/export/release', { exportId }).catch(() => {});
+        updateRunButton(); // stays disabled if another model is still loading
     }
 }
 

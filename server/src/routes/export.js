@@ -3,8 +3,8 @@ const archiver = require('archiver');
 const authMiddleware = require('../middleware/auth');
 const { asyncHandler } = require('../middleware/error');
 const exportSvc = require('../services/exportService');
-const { getSheets } = require('../services/derivativeService');
-const { buildRenameMap } = require('../services/namingService');
+const { getSheetsForExport } = require('../services/derivativeService');
+const { buildRenameMap, matchFilesToSheets } = require('../services/namingService');
 const {
     validateBody, validateParams,
     PROJECT_ID, EXPORT_ID, VERSION_URN, FILE_ID, AUTODESK_URN
@@ -67,20 +67,29 @@ router.post('/extract',
 );
 
 // Compute the rename map (no side effects) — used by the UI for live preview
-// and for the final download/upload payload.
+// and for the final download/upload payload. `sheetIds` limits the result to the
+// PDFs of those sheets; Autodesk's export itself always covers the whole file.
 router.post('/preview',
     validateBody({
         exportId: { required: true, re: EXPORT_ID },
         versionUrn: { required: true, re: VERSION_URN }
     }),
     asyncHandler(async (req, res) => {
-    const { exportId, versionUrn, pattern, separator, separators, placeholder } = req.body;
+    const { exportId, versionUrn, pattern, separator, separators, placeholder, sheetIds } = req.body;
     const cached = exportSvc.getCached(exportId);
     if (!cached) return res.status(404).json({ error: 'Export cache expired. Please re-export.' });
-    const files = [...cached.files.entries()].map(([id, f]) => ({
+    let files = [...cached.files.entries()].map(([id, f]) => ({
         id, name: f.name, size: f.size, isPdf: f.isPdf, entryName: f.entryName
     }));
-    const { sheets } = await getSheets(req.session.access_token, versionUrn);
+    const { sheets } = await getSheetsForExport(req.session.access_token, versionUrn);
+    let missing = [];
+    if (Array.isArray(sheetIds)) {
+        const wanted = new Set(sheetIds);
+        const matches = matchFilesToSheets(files, sheets);
+        files = files.filter((f) => wanted.has(matches.get(f.id)?.guid));
+        const found = new Set(files.map((f) => matches.get(f.id).guid));
+        missing = sheets.filter((s) => wanted.has(s.guid) && !found.has(s.guid)).map((s) => s.sheetNumber);
+    }
     const map = buildRenameMap(files, sheets, pattern || [], separators || separator || ' - ', { placeholder: placeholder || '' });
     // Return an array aligned with files so the client can render a table.
     const rows = files.map((f) => ({
@@ -91,7 +100,7 @@ router.post('/preview',
             ? { sheetNumber: map[f.id].sheet.sheetNumber, sheetName: map[f.id].sheet.sheetName }
             : null
     }));
-    res.json({ rows });
+    res.json({ rows, missing });
 }));
 
 // Stream all selected + renamed PDFs as a single ZIP.
@@ -112,7 +121,7 @@ router.post('/zip',
         ? allFiles.filter((f) => fileIds.includes(f.id))
         : allFiles;
 
-    const { sheets } = await getSheets(req.session.access_token, versionUrn);
+    const { sheets } = await getSheetsForExport(req.session.access_token, versionUrn);
     const map = buildRenameMap(selected, sheets, pattern || [], separators || separator || ' - ', { placeholder: placeholder || '' });
 
     res.setHeader('Content-Type', 'application/zip');
@@ -133,5 +142,13 @@ router.post('/zip',
     zip.finalize();
 }));
 
+// The page is done with an export: drop its PDFs from memory.
+router.post('/release',
+    validateBody({ exportId: { required: true, re: EXPORT_ID } }),
+    (req, res) => {
+        exportSvc.releaseExport(req.body.exportId);
+        res.json({ released: true });
+    }
+);
 
 module.exports = router;

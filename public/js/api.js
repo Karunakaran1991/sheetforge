@@ -1,15 +1,16 @@
 // Thin fetch wrapper with JSON + error handling.
 const api = {
-    async get(url) {
-        const r = await fetch(url);
+    async get(url, signal) {
+        const r = await fetch(url, { signal });
         if (!r.ok) throw new Error((await r.json()).error || `GET ${url} failed`);
         return r.json();
     },
-    async post(url, body) {
+    async post(url, body, signal) {
         const r = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body || {})
+            body: JSON.stringify(body || {}),
+            signal
         });
         if (!r.ok) {
             let msg;

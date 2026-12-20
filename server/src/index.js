@@ -50,8 +50,9 @@ app.use(express.static(path.resolve(__dirname, '..', '..', 'public'), {
 // Routes with per-group rate limits.
 app.use('/auth', authRateLimit, authRouter);
 app.use('/api/auth', authRateLimit, authRouter);
-app.use('/api', apiRateLimit, dataRouter);
+// Before dataRouter, whose auth check would otherwise run for /metadata/progress.
 app.use('/api/metadata', apiRateLimit, metadataRouter);
+app.use('/api', apiRateLimit, dataRouter);
 app.use('/api/export', apiRateLimit, exportRouter);
 app.use('/api/upload', apiRateLimit, uploadRouter);
 

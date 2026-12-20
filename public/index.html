@@ -56,6 +56,10 @@
             </div>
             <div class="topnav-right">
                 <span id="auth-badge" class="pill pill-primary"></span>
+                <button id="clear-cache" type="button" class="btn ghost" title="Clear the models and PDFs kept in memory. Your saved settings are not touched.">
+                    <span class="btn-icon" data-icon="x"></span>
+                    Clear memory
+                </button>
                 <button id="theme-toggle" class="icon-btn" title="Toggle theme" aria-label="Toggle theme">
                     <span class="theme-icon-light" data-icon="moon"></span>
                     <span class="theme-icon-dark" data-icon="sun"></span>
@@ -72,6 +76,7 @@
         <header class="page-head">
             <h1>Export <span class="hl">Revit sheets</span> with custom filenames</h1>
             <p class="page-sub">Pick a model, choose which parameters drive the filename, order them, and publish — as a ZIP, into ACC, or both.</p>
+            <p id="cache-note" class="muted" role="status"></p>
         </header>
 
         <!-- Step 1 — Source -->
@@ -101,17 +106,47 @@
             </button>
             <div class="step-body" id="params-body">
                 <div id="sheets-status" class="muted">Loading sheet metadata…</div>
+                <div id="early-read" class="early-read" hidden>
+                    <button id="early-read-btn" type="button" class="btn secondary sm">Try reading sheets now</button>
+                    <span id="early-read-note" class="muted" role="status"></span>
+                </div>
 
                 <div id="params-ui" class="hidden">
-                    <p class="muted">Click a parameter to include it. The ticked parameters become the building blocks of your filename in step&nbsp;3.</p>
+                    <p class="muted">Tick a parameter to include it. Click a column heading to sort. The ticked parameters become the building blocks of your filename in step&nbsp;3.</p>
                     <div class="group-bar">
                         <span id="selected-count" class="pill pill-primary">0 selected</span>
+                        <span id="param-count" class="muted" aria-live="polite"></span>
                         <div class="spacer"></div>
+                        <button id="params-save" type="button" class="btn secondary sm">
+                            <span class="btn-icon" data-icon="check"></span>Save settings
+                        </button>
+                        <button id="params-forget" type="button" class="btn ghost sm" hidden>Remove saved</button>
                         <button id="params-clear" type="button" class="btn ghost sm">
                             <span class="btn-icon" data-icon="x"></span>Clear
                         </button>
                     </div>
-                    <div id="param-groups" class="param-groups"></div>
+                    <p id="params-saved-status" class="muted" role="status"></p>
+                    <div class="param-filters">
+                        <input id="param-search" type="search" placeholder="Search name or value" aria-label="Search parameters" autocomplete="off" />
+                        <select id="param-source" aria-label="Filter by source"></select>
+                        <select id="param-show" aria-label="Filter by status">
+                            <option value="">All parameters</option>
+                            <option value="selected">Selected only</option>
+                            <option value="filled">With values only</option>
+                        </select>
+                    </div>
+                    <div class="table-scroll param-table-scroll">
+                        <table id="param-table" class="file-table param-table">
+                            <thead><tr>
+                                <th><button type="button" class="sort-btn" data-sort="selected">Use</button></th>
+                                <th><button type="button" class="sort-btn" data-sort="name">Parameter</button></th>
+                                <th><button type="button" class="sort-btn" data-sort="source">Source</button></th>
+                                <th><button type="button" class="sort-btn" data-sort="example">Example value</button></th>
+                                <th><button type="button" class="sort-btn" data-sort="filled">Sheets with value</button></th>
+                            </tr></thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
                 </div>
             </div>
         </section>
@@ -126,6 +161,15 @@
                 <span class="step-chevron" data-icon="chevron-down"></span>
             </button>
             <div class="step-body" id="arrange-body">
+                <div class="param-filters">
+                    <label class="set-field">Saved filename settings <select id="preset-select"></select></label>
+                    <button id="preset-delete" type="button" class="btn ghost sm" hidden>Delete</button>
+                </div>
+                <div class="param-filters">
+                    <input id="preset-name" type="search" maxlength="80" placeholder="Name for these filename settings" aria-label="Name for these filename settings" autocomplete="off" />
+                    <button id="preset-save" type="button" class="btn secondary sm">Save filename settings</button>
+                </div>
+                <p id="preset-note" class="muted" role="status"></p>
                 <p class="muted">Drag the parameters into the order you want. Drag a separator from the tray into the gaps between parameters.</p>
 
                 <label class="field-label">
@@ -151,19 +195,53 @@
                     <label class="field-label">Placeholder for missing values</label>
                     <input id="placeholder-input" type="text" value="" placeholder="(skip empty)" />
                 </div>
-
-                <label class="field-label">
-                    <span class="label-icon" data-icon="preview"></span>
-                    Preview (first 5 sheets)
-                </label>
-                <ul id="preview-list" class="preview-list"></ul>
             </div>
         </section>
 
-        <!-- Step 4 — Delivery -->
+        <!-- Step 4 — Preview -->
+        <section class="card step-card" id="preview-card" hidden>
+            <button class="step-heading" type="button" aria-expanded="true" aria-controls="preview-body">
+                <span class="step-num">4</span>
+                <span class="step-icon" data-icon="preview"></span>
+                <span class="step-title">Preview</span>
+                <span class="step-summary" id="preview-summary"></span>
+                <span class="step-chevron" data-icon="chevron-down"></span>
+            </button>
+            <div class="step-body" id="preview-body">
+                <p class="muted">Pick a set or tick the sheets you need. Only ticked sheets are exported, as PDFs and to Excel.</p>
+                <div class="param-filters">
+                    <label class="set-field">Sheet set <select id="set-select"></select></label>
+                    <label class="set-field">Group sets by <select id="set-group"></select></label>
+                    <label class="set-check"><input id="set-only" type="checkbox" /> Show ticked sheets only</label>
+                </div>
+                <div class="param-filters">
+                    <input id="set-name" type="search" maxlength="80" placeholder="Name for the ticked sheets" aria-label="Name for a new sheet set" autocomplete="off" />
+                    <button id="set-save" type="button" class="btn secondary sm">Save as set</button>
+                    <button id="set-delete" type="button" class="btn ghost sm" hidden>Delete set</button>
+                </div>
+                <p id="set-note" class="muted" role="status"></p>
+                <p class="muted">You can add more columns for the Excel file; they do not change the filenames.</p>
+                <div class="param-filters">
+                    <input id="preview-add" type="search" list="preview-add-options" placeholder="Add a column: type a parameter name" aria-label="Add a column to the preview" autocomplete="off" />
+                    <datalist id="preview-add-options"></datalist>
+                    <button id="preview-excel" type="button" class="btn secondary sm">
+                        <span class="btn-icon" data-icon="download"></span>Export to Excel
+                    </button>
+                </div>
+                <p id="preview-note" class="muted" role="status"></p>
+                <div class="table-scroll param-table-scroll">
+                    <table id="preview-table" class="file-table param-table preview-table">
+                        <thead><tr></tr></thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- Step 5 — Delivery -->
         <section class="card step-card" id="delivery-card" hidden>
             <button class="step-heading" type="button" aria-expanded="true" aria-controls="delivery-body">
-                <span class="step-num">4</span>
+                <span class="step-num">5</span>
                 <span class="step-icon" data-icon="cloud-up"></span>
                 <span class="step-title">Deliver the PDFs</span>
                 <span class="step-summary" id="delivery-summary"></span>
@@ -237,6 +315,7 @@
 <script src="/js/api.js"></script>
 <script src="/js/tree.js"></script>
 <script src="/js/naming.js"></script>
+<script src="/js/xlsx.js"></script>
 <script src="/js/app.js"></script>
 </body>
 </html>

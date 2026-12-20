@@ -54,6 +54,21 @@ async function downloadAndExtract(signedUrl, exportId) {
     return manifest;
 }
 
+/** Forget the PDFs of one export. */
+function releaseExport(exportId) {
+    exportCache.delete(exportId);
+}
+
+/** Forget every exported PDF. Returns how many bytes they used. */
+function clearExportCache() {
+    let bytes = 0;
+    for (const { files } of exportCache.values()) {
+        for (const f of files.values()) bytes += f.size;
+    }
+    exportCache.clear();
+    return bytes;
+}
+
 function getCached(exportId) {
     return exportCache.get(exportId);
 }
@@ -66,6 +81,8 @@ module.exports = {
     triggerExport,
     getExportStatus,
     downloadAndExtract,
+    releaseExport,
+    clearExportCache,
     getCached,
     getFile
 };

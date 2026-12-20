@@ -6,9 +6,11 @@ Web app that exports Revit sheets from Autodesk Construction Cloud (ACC) as PDFs
 
 - Sign in with Autodesk (3-legged OAuth) or paste an APS access token.
 - Browse ACC hubs → projects → folders, pick a Revit `.rvt` version.
-- Read sheet and title-block parameters via the APS **Model Derivative API** (translates the model to SVF2 and reads the property database).
+- Read sheet and title-block parameters via the ACC **Model Properties API**, using the APS **Model Derivative API** for the translation and the list of sheets.
 - Build a filename pattern by picking parameters as chips, drag to reorder, set a separator.
-- Live preview for the first five sheets.
+- Live preview of every sheet's filename, with extra parameter columns of your choice and an Excel export.
+- Save several named filename settings and load them for any model.
+- Export only the sheets you need: pick a Revit view/sheet set, tick sheets, group them by a parameter, or save your own sheet sets.
 - Trigger the ACC **Construction Files Export** to produce sheet PDFs.
 - Deliver the renamed PDFs by either:
   - Uploading to a chosen ACC folder (5-step Data Management + OSS upload).
@@ -51,8 +53,8 @@ Open http://localhost:8080, sign in with Autodesk, and you should see your ACC h
 ## How filename renaming works
 
 1. When you pick a Revit version, the app sends the version URN to the Model Derivative API, requesting (or reusing) an SVF2 translation. The first run on a given version takes longer because the translation has to complete.
-2. Once the derivative is ready, the server reads the properties endpoint, filters objects whose category is `Revit Sheets`, and flattens their parameters under `Sheet.<name>`. Title-block family-instance parameters hosted by each sheet are attached under `TitleBlock.<name>`.
-3. The UI shows the union of all parameter keys as draggable chips. You pick and order the ones you want in the filename and set a separator (default `" - "`).
+2. Once the derivative is ready, the server reads the sheets, title blocks and Project Information in one go through the ACC Model Properties API (or, if that fails, from the model's property database). Parameters of the sheet go under `Sheet.<name>`, including shared and project parameters. Title blocks are matched to sheets by sheet number and name; their own parameters go under `TitleBlock.<name>`. Project Information values (from the same source and the translation manifest) are added to every sheet under `ProjectInfo.<name>`.
+3. The UI shows the union of all parameter keys in a table you can sort, search and filter. You tick and order the ones you want in the filename and set a separator (default `" - "`).
 4. When you run the export, the server triggers the ACC Construction Files export in parallel with the naming pipeline, extracts the resulting PDFs in memory, matches each PDF to a sheet by its sheet number, and renames accordingly.
 5. Filenames are sanitized (Windows-reserved characters stripped, reserved device names like `CON` escaped, trailing dots/spaces trimmed, collisions deduped with `-1`, `-2`).
 
@@ -73,7 +75,7 @@ public/
   js/                       api, tree, naming, app
 ```
 
-All state is per-session. The extracted-PDF cache is in-memory with a 1-hour TTL; restart the server to clear it manually.
+All state is per-session. Picking a model always reads its newest version from Autodesk again; the server keeps only the last one read, in memory, to name its PDFs. Exported PDFs are held in memory during an export and dropped when it ends (or after an hour if the page was closed).
 
 ## Deployment notes
 
@@ -85,9 +87,9 @@ The app is a standard Node/Express process — any host that runs Node works.
 
 ## Known limitations
 
-- In-memory cache for extracted PDFs — large exports consume RAM; restart if you run into memory pressure.
+- Exported PDFs are held in memory while an export runs, so large exports need RAM.
 - Sheet ↔ PDF matching relies on the sheet number appearing in the PDF filename. If your Revit export template produces unusual names, adjust `matchFilesToSheets` in `server/src/services/namingService.js`.
-- Title-block host detection is best-effort across Revit property-database shapes. If your file produces empty `TitleBlock.*` entries, inspect the raw `/api/metadata/sheets` response in the browser devtools and extend `flattenSheetParameters` in `derivativeService.js`.
+- A title block is recognised by having a sheet number and at least one of Sheet Issue Date, Drawn By, Checked By, Designed By or Approved By. Sheets without one get a message and empty `TitleBlock.*` values. To recognise others, extend `TITLE_BLOCK_FIELDS` in `modelPropertiesService.js`.
 - Only 3-legged OAuth / user-delegated access is supported. For server-to-server workflows (2-legged), add a separate route.
 
 ## License

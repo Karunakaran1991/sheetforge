@@ -58,7 +58,7 @@ function renderName(pattern, separators, sheet, { placeholder = '', extension = 
         const raw = sheet.parameters?.[pattern[i]];
         const val = raw == null || raw === '' ? placeholder : String(raw);
         if (val !== '') {
-            if (parts.length > 0) activeSeps.push(seps[i - 1] || ' - ');
+            if (parts.length > 0) activeSeps.push(seps[i - 1] ?? ' - '); // '' means no separator
             parts.push(val);
         }
     }

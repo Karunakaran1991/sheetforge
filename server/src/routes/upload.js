@@ -2,7 +2,7 @@ const express = require('express');
 const authMiddleware = require('../middleware/auth');
 const { asyncHandler } = require('../middleware/error');
 const exportSvc = require('../services/exportService');
-const { getSheets } = require('../services/derivativeService');
+const { getSheetsForExport } = require('../services/derivativeService');
 const { buildRenameMap } = require('../services/namingService');
 const { uploadMany } = require('../services/uploadService');
 const {
@@ -33,7 +33,7 @@ router.post('/acc',
         ? allFiles.filter((f) => fileIds.includes(f.id))
         : allFiles;
 
-    const { sheets } = await getSheets(req.session.access_token, versionUrn);
+    const { sheets } = await getSheetsForExport(req.session.access_token, versionUrn);
     const map = buildRenameMap(selected, sheets, pattern || [], separators || separator || ' - ', { placeholder: placeholder || '' });
 
     const items = selected.map((f) => ({
